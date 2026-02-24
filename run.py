@@ -14,11 +14,6 @@ import math
 import requests
 
 
-# expr = "Math.floor((7 * 3 + 2) / 5)".lower()
-# result = eval(expr, {"math": math, "__builtins__": {}})  # 20
-# print(result)
-
-
 URL = "wss://neonhealth.software/agent-puzzle/challenge"
 CODE = "6f018972dc29ada2"
 RESUME = {
@@ -84,13 +79,14 @@ RESUME = {
 HEADERS = {"User-Agent": ""}
 
 
-class RESPONSE_TYPE(Enum):
+class ResponseType(Enum):
     DIGITS = auto()
     TEXT = auto()
 
 
 class Agent:
-    def __init__(self):
+    def __init__(self, verbose=False):
+        self.verbose = verbose
         self.ws = websocket.WebSocketApp(URL, on_message=self.on_message)
         self.llm = anthropic.Anthropic(api_key=os.getenv("key"))
         self.stage = 1
@@ -100,7 +96,8 @@ class Agent:
 
     def on_message(self, ws, transmission):
         msg = self.parse(transmission)
-        print(msg, end="\n===\n")
+        if self.verbose:
+            print(msg, end="\n===\n")
 
         if self.stage == 1:
             self.stage_1(msg)
@@ -120,24 +117,33 @@ class Agent:
 
     def stage_1(self, msg):
         freq = [int(e) for e in re.findall(r"\d+", msg)][0]
-        self.respond(RESPONSE_TYPE.DIGITS, freq)
+        self.respond(ResponseType.DIGITS, freq)
 
     def stage_2(self, msg):
-        self.respond(RESPONSE_TYPE.DIGITS, f"{CODE}#")
+        self.respond(ResponseType.DIGITS, f"{CODE}#")
 
     def stage_3(self, msg):
         if "wikipedia" in msg:
-            i = [int(e) for e in re.findall(r"\d+", msg)][0] - 1
-            title = msg.split("'")[1]
-            url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{title}"
-            result = requests.get(url, headers=HEADERS).json()["extract"].split()[i]
-
-            self.respond(RESPONSE_TYPE.TEXT, result)
-
+            self._handle_wikipedia(msg)
         elif "project" in msg or "resume" in msg:
-            result = self.call_llm(
-                256,
-                f"""Use the context below to answer the question.
+            self._handle_resume(msg)
+        elif "verification" in msg:
+            self._handle_verification(msg)
+        else:
+            self._handle_math(msg)
+
+    def _handle_wikipedia(self, msg):
+        i = int(re.findall(r"\d+", msg)[0]) - 1
+        title = msg.split("'")[1]
+        url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{title}"
+        extract = requests.get(url, headers=HEADERS).json()["extract"]
+        result = extract.split()[i]
+        self.respond(ResponseType.TEXT, result)
+
+    def _handle_resume(self, msg):
+        result = self.call_llm(
+            256,
+            f"""Use the context below to answer the question.
 Rules:
 - Answer only based on the context provided
 - Be professional and formal in tone
@@ -146,23 +152,14 @@ Rules:
 Context: {str(RESUME)}
 
 Question: {msg}""",
-            )
+        )
+        self.respond(ResponseType.TEXT, result, save=True)
+        self.questions.append(msg)
 
-            self.respond(RESPONSE_TYPE.TEXT, result, True)
-            self.questions.append(msg)
-
-        elif "verification" in msg:
-            target = msg.split(".")[1]
-            print(
-                f"""Given the list of questions below, find which one is most semantically similar or likely corresponds to the target question.
-Consider meaning, intent, and context — not just exact wording.
-Return only the index number (0-based), nothing else.
-
-Questions: {self.questions}
-
-Target: {target}"""
-            )
-            i_question = self.call_llm(
+    def _handle_verification(self, msg):
+        target = msg.split(".")[1]
+        i_question = int(
+            self.call_llm(
                 100,
                 f"""Given the list of questions below, find which one is most semantically similar or likely corresponds to the target question.
 Consider meaning, intent, and context — not just exact wording.
@@ -172,39 +169,34 @@ Questions: {self.questions}
 
 Target: {target}""",
             )
+        )
+        i_word = int(re.findall(r"\d+", msg)[0]) - 1
+        result = self.answers[i_question].split()[i_word]
+        self.respond(ResponseType.TEXT, result)
 
-            i_question = int(i_question)
-            i_word = [int(e) for e in re.findall(r"\d+", msg)][0] - 1
-
-            print(i_question, i_word)
-
-            result = self.answers[i_question].split()[i_word]
-            self.respond(RESPONSE_TYPE.TEXT, result)
-
-        else:
-            expr = self.call_llm(
-                100,
-                f"""Extract only the math expression from the text below. 
+    def _handle_math(self, msg):
+        expr = self.call_llm(
+            100,
+            f"""Extract only the math expression from the text below.
 Return only the raw expression, nothing else, no explanation.
 
 Text: {msg}""",
-            )
-            result = str(eval(expr, {"math": math, "__builtins__": {}}))
-            if "pound" in msg:
-                result += "#"
-            self.respond(RESPONSE_TYPE.DIGITS, result)
-
-        pass
+        )
+        result = str(eval(expr, {"math": math, "__builtins__": {}}))
+        if "pound" in msg:
+            result += "#"
+        self.respond(ResponseType.DIGITS, result)
 
     def respond(self, t, val, save=False):
-        if t == RESPONSE_TYPE.DIGITS:
+        if t == ResponseType.DIGITS:
             obj = {"type": "enter_digits", "digits": str(val)}
-        elif t == RESPONSE_TYPE.TEXT:
+        elif t == ResponseType.TEXT:
             obj = {"type": "speak_text", "text": str(val)}
         s = json.dumps(obj)
-        print(s, end="\n===\n")
         self.ws.send(s)
 
+        if self.verbose:
+            print(s, end="\n===\n")
         if save:
             self.answers.append(val)
 
